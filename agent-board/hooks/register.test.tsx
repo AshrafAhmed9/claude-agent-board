@@ -178,15 +178,16 @@ test('/pin-artifact rejects non-https and adds a valid url', async ($, on) => {
 
   const bad = await $.command.run({ command: 'pin-artifact', args: 'http://x.com/a' } as any)
   expect(bad.text).toMatch(/https/)
-  expect(store.has('pins:artifacts')).toBe(false)
+  expect([...store.keys()].some(k => k.startsWith('pins:artifact:'))).toBe(false)
 
   await $.command.run({ command: 'pin-artifact', args: 'https://x.com/a/report' } as any)
-  expect(store.get('pins:artifacts')).toEqual([
-    { url: 'https://x.com/a/report', name: 'report' },
-  ])
+  expect(store.get('pins:artifact:https%3A%2F%2Fx.com%2Fa%2Freport')).toEqual({
+    url: 'https://x.com/a/report',
+    name: 'report',
+  })
 
   await $.command.run({ command: 'unpin-artifact', args: 'report' } as any)
-  expect(store.get('pins:artifacts')).toEqual([])
+  expect(store.has('pins:artifact:https%3A%2F%2Fx.com%2Fa%2Freport')).toBe(false)
 })
 
 test('the collapse toggle hides the rows', async ($, on) => {
@@ -293,10 +294,13 @@ test('/pin-folder rejects a relative path and defaults to the cwd', async ($, on
 
   const bad = await $.command.run({ command: 'pin-folder', args: 'src/x' } as any)
   expect(bad.text).toMatch(/absolute/)
-  expect(store.has('pins:folders')).toBe(false)
+  expect([...store.keys()].some(k => k.startsWith('pins:folder:'))).toBe(false)
 
   await $.command.run({ command: 'pin-folder', args: '' } as any)
-  expect(store.get('pins:folders')).toEqual([{ path: '/work/proj', name: 'proj' }])
+  expect(store.get('pins:folder:%2Fwork%2Fproj')).toEqual({
+    path: '/work/proj',
+    name: 'proj',
+  })
 })
 
 test('/pin-chat stores the current session', async ($, on) => {
@@ -305,7 +309,7 @@ test('/pin-chat stores the current session', async ($, on) => {
   await start($)
 
   await $.command.run({ command: 'pin-chat', args: 'my chat' } as any)
-  expect(store.get('pins:chats')).toEqual([{ sessionId: 'me', title: 'my chat' }])
+  expect(store.get('pins:chat:me')).toEqual({ sessionId: 'me', title: 'my chat' })
 })
 
 test('a folder row runs open with the path, and PINNED draws above SUBAGENTS', async ($, on) => {
@@ -332,5 +336,64 @@ test('a folder row runs open with the path, and PINNED draws above SUBAGENTS', a
     'FOLDERS',
     'SUBAGENTS',
   ])
+  await ui.unmount()
+})
+
+test('old array pin keys move to one key per pin', async ($, on) => {
+  messages = []
+  const { store } = await setup(on, () => [], {
+    'pins:artifacts': [{ url: 'https://x.com/a', name: 'a' }],
+    'pins:chats': [{ sessionId: 's1', title: 'one' }],
+    'pins:folders': [{ path: '/work/p', name: 'p' }],
+  })
+  await start($)
+
+  expect(store.has('pins:artifacts')).toBe(false)
+  expect(store.has('pins:chats')).toBe(false)
+  expect(store.has('pins:folders')).toBe(false)
+  expect(store.get('pins:artifact:https%3A%2F%2Fx.com%2Fa')).toEqual({
+    url: 'https://x.com/a',
+    name: 'a',
+  })
+  expect(store.get('pins:chat:s1')).toEqual({ sessionId: 's1', title: 'one' })
+  expect(store.get('pins:folder:%2Fwork%2Fp')).toEqual({ path: '/work/p', name: 'p' })
+})
+
+test('a malformed session entry is deleted and the board still updates', async ($, on) => {
+  messages = []
+  const { clock, store } = await setup(on, () => [], {
+    'session:bad1': { title: 'x' },
+    'session:bad2': { updatedAt: 100000, agents: 'nope' },
+    'session:good': {
+      sessionId: 'good',
+      title: 'good',
+      updatedAt: 100000,
+      agents: [{ id: 'g', type: 't', description: 'd', status: 'running' }],
+    },
+  })
+  await start($)
+  await clock.settle()
+
+  expect(store.has('session:bad1')).toBe(false)
+  expect(store.has('session:bad2')).toBe(false)
+  expect(store.has('session:good')).toBe(true)
+  expect(store.has('session:me')).toBe(true)
+})
+
+test('x on one pin leaves a pin added meanwhile alone', async ($, on) => {
+  messages = []
+  const { clock, store } = await setup(on, () => [], {
+    'pins:artifact:https%3A%2F%2Fx.com%2Fa': { url: 'https://x.com/a', name: 'a' },
+  })
+  await start($)
+  await clock.settle()
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  // another chat pins after this pane drew its list
+  store.set('pins:artifact:https%3A%2F%2Fx.com%2Fb', { url: 'https://x.com/b', name: 'b' })
+  await ui.press({ key: 'unpin-https://x.com/a' })
+
+  expect(store.has('pins:artifact:https%3A%2F%2Fx.com%2Fa')).toBe(false)
+  expect(store.has('pins:artifact:https%3A%2F%2Fx.com%2Fb')).toBe(true)
   await ui.unmount()
 })

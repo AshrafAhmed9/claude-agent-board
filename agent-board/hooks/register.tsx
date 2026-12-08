@@ -8,9 +8,16 @@ import type { Recent } from './model'
 
 const PANE = 'agent-board'
 const PREFIX = 'session:'
-const PINS_KEY = 'pins:artifacts'
-const CHATS_KEY = 'pins:chats'
-const FOLDERS_KEY = 'pins:folders'
+// One store key per pin, so two chats pinning at once never overwrite each other.
+const CHAT_PREFIX = 'pins:chat:'
+const ARTIFACT_PREFIX = 'pins:artifact:'
+const FOLDER_PREFIX = 'pins:folder:'
+// Earlier versions kept each kind as one array under these keys.
+const LEGACY = {
+  'pins:chats': CHAT_PREFIX,
+  'pins:artifacts': ARTIFACT_PREFIX,
+  'pins:folders': FOLDER_PREFIX,
+} as const
 const THEME_KEY = 'theme:on'
 const STALE_MS = 15000
 const LIVE = ['pending', 'running', 'waiting']
@@ -78,12 +85,73 @@ const nameFromUrl = (url: string) => {
   return last || url
 }
 
-async function readList<T>($: EngineInterface, key: string): Promise<T[]> {
-  const list = await $.store.get(key)
-  return Array.isArray(list) ? (list as T[]) : []
+const chatKey = (sessionId: string) => CHAT_PREFIX + sessionId
+const artifactKey = (url: string) => ARTIFACT_PREFIX + encodeURIComponent(url)
+const folderKey = (path: string) => FOLDER_PREFIX + encodeURIComponent(path)
+
+const isChat = (v: unknown): v is ChatPin =>
+  typeof v === 'object' && v !== null &&
+  typeof (v as ChatPin).sessionId === 'string' && typeof (v as ChatPin).title === 'string'
+const isArtifact = (v: unknown): v is Pin =>
+  typeof v === 'object' && v !== null &&
+  typeof (v as Pin).url === 'string' && typeof (v as Pin).name === 'string'
+const isFolder = (v: unknown): v is FolderPin =>
+  typeof v === 'object' && v !== null &&
+  typeof (v as FolderPin).path === 'string' && typeof (v as FolderPin).name === 'string'
+
+// Every pin under a prefix; a malformed one is deleted.
+async function listPins<T>(
+  $: EngineInterface,
+  prefix: string,
+  isValid: (v: unknown) => v is T,
+): Promise<T[]> {
+  const out: T[] = []
+  for (const key of await $.store.keys()) {
+    if (!key.startsWith(prefix)) continue
+    const value = await $.store.get(key)
+    if (isValid(value)) {
+      out.push(value)
+    } else {
+      await $.store.delete(key)
+    }
+  }
+  return out
 }
 
-const readPins = ($: EngineInterface) => readList<Pin>($, PINS_KEY)
+async function refreshPins($: EngineInterface) {
+  const chats = await listPins($, CHAT_PREFIX, isChat)
+  const artifacts = await listPins($, ARTIFACT_PREFIX, isArtifact)
+  const folders = await listPins($, FOLDER_PREFIX, isFolder)
+  await update($, chatPins, () => chats)
+  await update($, pins, () => artifacts)
+  await update($, folderPins, () => folders)
+}
+
+// Moves the old array keys into one key per pin, then drops the array.
+async function migratePins($: EngineInterface) {
+  for (const [legacy, prefix] of Object.entries(LEGACY)) {
+    const old = await $.store.get(legacy)
+    if (old === undefined) continue
+    if (Array.isArray(old)) {
+      for (const item of old) {
+        if (prefix === CHAT_PREFIX && isChat(item)) await $.store.set(chatKey(item.sessionId), item)
+        if (prefix === ARTIFACT_PREFIX && isArtifact(item)) await $.store.set(artifactKey(item.url), item)
+        if (prefix === FOLDER_PREFIX && isFolder(item)) await $.store.set(folderKey(item.path), item)
+      }
+    }
+    await $.store.delete(legacy)
+  }
+}
+
+// Runs a press handler's body; a failure becomes a toast, not a dead button.
+async function guarded($: EngineInterface, body: () => unknown) {
+  try {
+    await body()
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    $.ui.toast(`agent-board: ${short(oneLine(msg), 120)}`)
+  }
+}
 
 // macOS `open`, by argument vector (no shell).
 async function openWith($: EngineInterface, argv: string[]) {
@@ -107,6 +175,7 @@ export const register: Register = on => {
   // Each agent's last five tool calls, newest first. Read at the next tick.
   const recent = new Map<string, Recent[]>()
   let title = ''
+  let timer: { cancel: () => void } | undefined
 
   on('tool.call', async ($, e, next) => {
     if (e.agentId) {
@@ -157,7 +226,14 @@ export const register: Register = on => {
         for (const key of await $.store.keys()) {
           if (!key.startsWith(PREFIX)) continue
           const entry = (await $.store.get(key)) as BoardEntry | undefined
-          if (!entry) continue
+          if (
+            !entry ||
+            typeof entry.updatedAt !== 'number' ||
+            !Array.isArray(entry.agents)
+          ) {
+            await $.store.delete(key)
+            continue
+          }
           if (now - entry.updatedAt > STALE_MS) {
             await $.store.delete(key)
           } else {
@@ -170,12 +246,7 @@ export const register: Register = on => {
             Number(a.sessionId === sessionId),
         )
         await update($, board, () => entries)
-        const list = await readPins($)
-        await update($, pins, () => list)
-        const chats = await readList<ChatPin>($, CHATS_KEY)
-        await update($, chatPins, () => chats)
-        const folders = await readList<FolderPin>($, FOLDERS_KEY)
-        await update($, folderPins, () => folders)
+        await refreshPins($)
 
         const n = entries.reduce((sum, g) => sum + g.agents.length, 0)
         $.ui.status(n > 0 ? `${n} subagents running` : undefined)
@@ -183,41 +254,28 @@ export const register: Register = on => {
         // One failed store or agent call must not stop the timer.
       }
     }
-    await $.command.register({
-      name: 'board',
-      description: 'Reopen the subagents explorer pane',
-    })
-    await $.command.register({
-      name: 'pin-artifact',
-      description: 'Pin an artifact link: /pin-artifact <https url> [name]',
-    })
-    await $.command.register({
-      name: 'unpin-artifact',
-      description: 'Remove a pinned artifact by name or url',
-    })
-    await $.command.register({
-      name: 'pin-chat',
-      description: 'Pin this chat: /pin-chat [name]',
-    })
-    await $.command.register({
-      name: 'unpin-chat',
-      description: 'Unpin this chat, or a pinned chat by name',
-    })
-    await $.command.register({
-      name: 'pin-folder',
-      description: 'Pin a folder: /pin-folder [absolute path] [name]',
-    })
-    await $.command.register({
-      name: 'unpin-folder',
-      description: 'Remove a pinned folder by name or path',
-    })
-    await $.command.register({
-      name: 'vscode-theme',
-      description: 'Toggle the dark workbench look',
-    })
-    void $.ui.open({ id: PANE, title: 'Explorer' })
-    if ((await $.store.get(THEME_KEY)) === true) await applyTheme($)
-    $.clock.every(3000, tick)
+    try {
+      for (const command of [
+        { name: 'board', description: 'Reopen the subagents explorer pane' },
+        { name: 'pin-artifact', description: 'Pin an artifact link: /pin-artifact <https url> [name]' },
+        { name: 'unpin-artifact', description: 'Remove a pinned artifact by name or url' },
+        { name: 'pin-chat', description: 'Pin this chat: /pin-chat [name]' },
+        { name: 'unpin-chat', description: 'Unpin this chat, or a pinned chat by name' },
+        { name: 'pin-folder', description: 'Pin a folder: /pin-folder [absolute path] [name]' },
+        { name: 'unpin-folder', description: 'Remove a pinned folder by name or path' },
+        { name: 'vscode-theme', description: 'Toggle the dark workbench look' },
+      ]) {
+        await $.command.register(command)
+      }
+      void $.ui.open({ id: PANE, title: 'Explorer' })
+      await migratePins($)
+      if ((await $.store.get(THEME_KEY)) === true) await applyTheme($)
+    } catch (err) {
+      // Setup trouble must not stop the timer or the session.
+      $.ui.toast(`agent-board: ${String(err)}`)
+    }
+    timer?.cancel()
+    timer = $.clock.every(3000, tick)
     await tick()
 
     return next(e)
@@ -235,21 +293,20 @@ export const register: Register = on => {
       return { text: 'Only https URLs can be pinned: /pin-artifact <url> [name]' }
     }
     const name = rest.join(' ') || nameFromUrl(url)
-    const list = (await readPins($)).filter(p => p.url !== url)
-    list.push({ url, name })
-    await $.store.set(PINS_KEY, list)
-    await update($, pins, () => list)
+    await $.store.set(artifactKey(url), { url, name })
+    await refreshPins($)
 
     return { text: `Pinned ${name}.` }
   })
 
   on('command.run', { command: 'unpin-artifact' }, async ($, e) => {
     const key = e.args.trim()
-    const list = await readPins($)
-    const left = list.filter(p => p.url !== key && p.name !== key)
-    if (left.length === list.length) return { text: `No pin matches "${key}".` }
-    await $.store.set(PINS_KEY, left)
-    await update($, pins, () => left)
+    const hits = (await listPins($, ARTIFACT_PREFIX, isArtifact)).filter(
+      p => p.url === key || p.name === key,
+    )
+    if (hits.length === 0) return { text: `No pin matches "${key}".` }
+    for (const p of hits) await $.store.delete(artifactKey(p.url))
+    await refreshPins($)
 
     return { text: `Unpinned ${key}.` }
   })
@@ -257,12 +314,8 @@ export const register: Register = on => {
   on('command.run', { command: 'pin-chat' }, async ($, e) => {
     const sessionId = await $.session.id()
     const name = e.args.trim() || title || sessionId.slice(0, 8)
-    const list = (await readList<ChatPin>($, CHATS_KEY)).filter(
-      p => p.sessionId !== sessionId,
-    )
-    list.push({ sessionId, title: name })
-    await $.store.set(CHATS_KEY, list)
-    await update($, chatPins, () => list)
+    await $.store.set(chatKey(sessionId), { sessionId, title: name })
+    await refreshPins($)
 
     return { text: `Pinned chat ${name}.` }
   })
@@ -270,13 +323,12 @@ export const register: Register = on => {
   on('command.run', { command: 'unpin-chat' }, async ($, e) => {
     const sessionId = await $.session.id()
     const key = e.args.trim()
-    const list = await readList<ChatPin>($, CHATS_KEY)
-    const left = list.filter(p =>
-      key ? p.title !== key && p.sessionId !== key : p.sessionId !== sessionId,
+    const hits = (await listPins($, CHAT_PREFIX, isChat)).filter(p =>
+      key ? p.title === key || p.sessionId === key : p.sessionId === sessionId,
     )
-    if (left.length === list.length) return { text: 'No matching pinned chat.' }
-    await $.store.set(CHATS_KEY, left)
-    await update($, chatPins, () => left)
+    if (hits.length === 0) return { text: 'No matching pinned chat.' }
+    for (const p of hits) await $.store.delete(chatKey(p.sessionId))
+    await refreshPins($)
 
     return { text: 'Unpinned chat.' }
   })
@@ -291,23 +343,20 @@ export const register: Register = on => {
     if (stat?.kind !== 'dir') return { text: `${path} is not a folder.` }
     const name =
       rest.join(' ') || path.split('/').filter(Boolean).pop() || path
-    const list = (await readList<FolderPin>($, FOLDERS_KEY)).filter(
-      p => p.path !== path,
-    )
-    list.push({ path, name })
-    await $.store.set(FOLDERS_KEY, list)
-    await update($, folderPins, () => list)
+    await $.store.set(folderKey(path), { path, name })
+    await refreshPins($)
 
     return { text: `Pinned ${name}.` }
   })
 
   on('command.run', { command: 'unpin-folder' }, async ($, e) => {
     const key = e.args.trim()
-    const list = await readList<FolderPin>($, FOLDERS_KEY)
-    const left = list.filter(p => p.path !== key && p.name !== key)
-    if (left.length === list.length) return { text: `No pin matches "${key}".` }
-    await $.store.set(FOLDERS_KEY, left)
-    await update($, folderPins, () => left)
+    const hits = (await listPins($, FOLDER_PREFIX, isFolder)).filter(
+      p => p.path === key || p.name === key,
+    )
+    if (hits.length === 0) return { text: `No pin matches "${key}".` }
+    for (const p of hits) await $.store.delete(folderKey(p.path))
+    await refreshPins($)
 
     return { text: `Unpinned ${key}.` }
   })
@@ -356,7 +405,7 @@ export const register: Register = on => {
     const groups = entries.filter(g => g.agents.length > 0)
     const live = groups.reduce((sum, g) => sum + g.agents.length, 0)
     const toggle = (name: string) =>
-      update($, collapsed, c => ({ ...c, [name]: !c[name] }))
+      guarded($, () => update($, collapsed, c => ({ ...c, [name]: !c[name] })))
     const arrow = (name: string) => (fold[name] ? '▸' : '▾')
 
     return (
@@ -384,13 +433,12 @@ export const register: Register = on => {
               <Button
                 key={`unpin-chat-${p.sessionId}`}
                 label="×"
-                onPress={async () => {
-                  const left = (await readList<ChatPin>($, CHATS_KEY)).filter(
-                    x => x.sessionId !== p.sessionId,
-                  )
-                  await $.store.set(CHATS_KEY, left)
-                  await update($, chatPins, () => left)
-                }}
+                onPress={() =>
+                  guarded($, async () => {
+                    await $.store.delete(chatKey(p.sessionId))
+                    await refreshPins($)
+                  })
+                }
               />
             </Box>
           ))}
@@ -412,11 +460,12 @@ export const register: Register = on => {
               <Button
                 key={`unpin-${p.url}`}
                 label="×"
-                onPress={async () => {
-                  const left = (await readPins($)).filter(x => x.url !== p.url)
-                  await $.store.set(PINS_KEY, left)
-                  await update($, pins, () => left)
-                }}
+                onPress={() =>
+                  guarded($, async () => {
+                    await $.store.delete(artifactKey(p.url))
+                    await refreshPins($)
+                  })
+                }
               />
             </Box>
           ))}
@@ -448,13 +497,12 @@ export const register: Register = on => {
               <Button
                 key={`unpin-folder-${p.path}`}
                 label="×"
-                onPress={async () => {
-                  const left = (await readList<FolderPin>($, FOLDERS_KEY)).filter(
-                    x => x.path !== p.path,
-                  )
-                  await $.store.set(FOLDERS_KEY, left)
-                  await update($, folderPins, () => left)
-                }}
+                onPress={() =>
+                  guarded($, async () => {
+                    await $.store.delete(folderKey(p.path))
+                    await refreshPins($)
+                  })
+                }
               />
             </Box>
           ))}
@@ -490,7 +538,9 @@ export const register: Register = on => {
                       key={`row-${a.id}`}
                       label={`${isOpen ? '▾' : '▸'} ${GLYPH[a.status] ?? '○'} ${a.type} [${modelFamily(a.model)}] ${short(a.description, 60)}`}
                       onPress={() =>
-                        update($, expanded, x => ({ ...x, [a.id]: !x[a.id] }))
+                        guarded($, () =>
+                          update($, expanded, x => ({ ...x, [a.id]: !x[a.id] })),
+                        )
                       }
                     />
                     <Box paddingLeft={2}>
@@ -520,7 +570,7 @@ export const register: Register = on => {
                           <Button
                             key={`open-${a.id}`}
                             label="Open transcript"
-                            onPress={() => $.ui.view({ agentId: a.id })}
+                            onPress={() => guarded($, () => $.ui.view({ agentId: a.id }))}
                           />
                         )}
                       </Box>
