@@ -20,12 +20,16 @@ export type BoardEntry = {
 }
 
 export type Pin = { url: string; name: string }
+export type ChatPin = { sessionId: string; title: string }
+export type FolderPin = { path: string; name: string }
 
 declare module 'claude-code' {
   interface PluginState {
     'agent-board': {
       board: BoardEntry[]
       pins: Pin[]
+      chatPins: ChatPin[]
+      folderPins: FolderPin[]
       collapsed: Record<string, boolean>
       expanded: Record<string, boolean>
     }

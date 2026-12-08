@@ -50,11 +50,22 @@ async function setup(
   })
   on('session.messages', () => ({ value: messages }))
   on('session.id', () => ({ value: 'me' }))
+  on('session.cwd', () => ({ value: '/work/proj' }))
+  on('fs.stat', (_: any, e: any) =>
+    e.path.startsWith('/work') || e.path.startsWith('/tmp')
+      ? { value: { kind: 'dir', size: 0, mtimeMs: 0, isLink: false, version: 1 } }
+      : { value: undefined },
+  )
+  on('process.run', (_: any, e: any) => {
+    ran.push([...e.argv])
+    return { value: { exitCode: 0, stdout: '', stderr: '' } }
+  })
   on('agent.list', () => ({ value: getAgents() }))
   on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
   return { clock, statuses, store }
 }
 
+const ran: string[][] = []
 let messages: { role: string; text: string; toolUses: [] }[] = []
 
 const start = ($: any) =>
@@ -81,10 +92,8 @@ test('a stale entry is dropped and a fresh one kept', async ($, on) => {
   expect(store.has('session:fresh')).toBe(true)
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.find({ type: 'Link', text: /fresh/ }))?.props.href).toBe(
-    'claude://claude.ai/epitaxy/local_fresh',
-  )
-  expect(await ui.find({ type: 'Link', text: /old/ })).toBeFalsy()
+  expect(await ui.find({ type: 'Button', text: /fresh/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Button', text: /old/ })).toBeFalsy()
   await ui.unmount()
 })
 
@@ -274,5 +283,54 @@ test('pressing an agent row shows its Task line and again hides it', async ($, o
   expect(await ui.find({ type: 'Text', text: /Model: claude-haiku-4/ })).toBeTruthy()
   await ui.press({ key: 'row-a1' })
   expect(await ui.find({ type: 'Text', text: /Task: task a1/ })).toBeFalsy()
+  await ui.unmount()
+})
+
+test('/pin-folder rejects a relative path and defaults to the cwd', async ($, on) => {
+  messages = []
+  const { store } = await setup(on, () => [])
+  await start($)
+
+  const bad = await $.command.run({ command: 'pin-folder', args: 'src/x' } as any)
+  expect(bad.text).toMatch(/absolute/)
+  expect(store.has('pins:folders')).toBe(false)
+
+  await $.command.run({ command: 'pin-folder', args: '' } as any)
+  expect(store.get('pins:folders')).toEqual([{ path: '/work/proj', name: 'proj' }])
+})
+
+test('/pin-chat stores the current session', async ($, on) => {
+  messages = []
+  const { store } = await setup(on, () => [])
+  await start($)
+
+  await $.command.run({ command: 'pin-chat', args: 'my chat' } as any)
+  expect(store.get('pins:chats')).toEqual([{ sessionId: 'me', title: 'my chat' }])
+})
+
+test('a folder row runs open with the path, and PINNED draws above SUBAGENTS', async ($, on) => {
+  messages = []
+  ran.length = 0
+  const { clock } = await setup(on, () => [])
+  await start($)
+  await $.command.run({ command: 'pin-folder', args: '/work/proj' } as any)
+  await clock.settle()
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'folder-/work/proj' })
+  expect(ran).toContainEqual(['open', '/work/proj'])
+  await ui.press({ key: 'code-/work/proj' })
+  expect(ran).toContainEqual(['open', '-a', 'Visual Studio Code', '/work/proj'])
+
+  expect(await ui.find({ type: 'Text', text: /^PINNED$/ })).toBeTruthy()
+  const heads = (await ui.findAll({ type: 'Button', text: /CHATS|ARTIFACTS|FOLDERS|SUBAGENTS/ })).map(
+    b => b.text,
+  )
+  expect(heads.map(h => h.replace(/^\S+ (\S+).*/, '$1'))).toEqual([
+    'CHATS',
+    'ARTIFACTS',
+    'FOLDERS',
+    'SUBAGENTS',
+  ])
   await ui.unmount()
 })
