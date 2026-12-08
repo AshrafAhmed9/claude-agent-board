@@ -1,0 +1,5 @@
+{
+  "name": "agent-board",
+  "owner": { "name": "AshrafAhmed9" },
+  "plugins": [{ "name": "agent-board", "source": "./agent-board" }]
+}

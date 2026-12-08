@@ -1,0 +1,229 @@
+import { expect, mock, test } from 'claude-code/testing'
+
+const agent = (id: string, status: string) => ({
+  id,
+  description: `task ${id}`,
+  type: 'general-purpose',
+  status,
+  kind: 'local_agent',
+  taskStatus: 'running',
+})
+
+const PANE = {
+  plugin: 'agent-board',
+  component: 'Pane',
+  requestId: 'agent-board',
+  props: {
+    title: 'Subagents',
+    isFocused: false,
+    bodyColumns: 80,
+    placement: 'dock',
+    scroll: { offset: 0, bodyRows: 20 },
+    view: {},
+  },
+} as const
+
+async function setup(
+  on: any,
+  getAgents: () => ReturnType<typeof agent>[],
+  entries: Record<string, unknown> = {},
+) {
+  const clock = mock.clock(on, { now: 100000 })
+  const store = new Map(Object.entries(entries))
+  on('store.get', (_: any, e: any) => ({ value: store.get(e.key) }))
+  on('store.set', (_: any, e: any) => {
+    store.set(e.key, e.value)
+    return { value: undefined }
+  })
+  on('store.delete', (_: any, e: any) => {
+    store.delete(e.key)
+    return { value: undefined }
+  })
+  on('store.keys', () => ({ value: [...store.keys()] }))
+  const statuses: (string | undefined)[] = []
+  on('command.register', () => ({ value: { command: 'board' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.status', (_: any, e: any) => {
+    statuses.push(e.text)
+    return { value: undefined }
+  })
+  on('session.messages', () => ({ value: messages }))
+  on('session.id', () => ({ value: 'me' }))
+  on('agent.list', () => ({ value: getAgents() }))
+  on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
+  return { clock, statuses, store }
+}
+
+let messages: { role: string; text: string; toolUses: [] }[] = []
+
+const start = ($: any) =>
+  $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+test('a stale entry is dropped and a fresh one kept', async ($, on) => {
+  const other = (id: string, updatedAt: number) => ({
+    sessionId: id,
+    title: id,
+    updatedAt,
+    agents: [
+      { id: `a-${id}`, type: 'Explore', description: 'x', status: 'running' },
+    ],
+  })
+  const { clock, store } = await setup(on, () => [], {
+    'session:old': other('old', 100000 - 16000),
+    'session:fresh': other('fresh', 100000 - 5000),
+  })
+
+  await start($)
+  await clock.settle()
+
+  expect(store.has('session:old')).toBe(false)
+  expect(store.has('session:fresh')).toBe(true)
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Link', text: /fresh/ }))?.props.href).toBe(
+    'claude://claude.ai/epitaxy/local_fresh',
+  )
+  expect(await ui.find({ type: 'Link', text: /old/ })).toBeFalsy()
+  await ui.unmount()
+})
+
+test('only pending, running and waiting agents are published', async ($, on) => {
+  const { clock, store } = await setup(on, () => [
+    agent('p', 'pending'),
+    agent('r', 'running'),
+    agent('w', 'waiting'),
+    agent('i', 'idle'),
+    agent('c', 'completed'),
+    agent('f', 'failed'),
+  ])
+
+  await start($)
+  await clock.settle()
+
+  const mine = store.get('session:me') as {
+    agents: { id: string }[]
+  }
+  expect(mine.agents.map(a => a.id)).toEqual(['p', 'r', 'w'])
+})
+
+test('status text is empty for 0 agents and counts 2', async ($, on) => {
+  const agents = [agent('a', 'running'), agent('b', 'pending')]
+  let list: ReturnType<typeof agent>[] = []
+  const { clock, statuses } = await setup(on, () => list)
+
+  await start($)
+  await clock.settle()
+  expect(statuses.at(-1)).toBeUndefined()
+
+  list = agents
+  await clock.advance(3000)
+  expect(statuses.at(-1)).toBe('2 subagents running')
+})
+
+test('the title is the first prompt, collapsed and cut, else the id', async ($, on) => {
+  messages = []
+  const { clock, store } = await setup(on, () => [])
+  await start($)
+  await clock.settle()
+  expect((store.get('session:me') as { title: string }).title).toBe('me')
+
+  messages = [
+    { role: 'user', text: '', toolUses: [] },
+    {
+      role: 'user',
+      text: 'fix   the\nlogin bug in the auth module and also the signup page',
+      toolUses: [],
+    },
+  ]
+  await clock.advance(3000)
+  const title = (store.get('session:me') as { title: string }).title
+  expect(title).toBe('fix the login bug in the auth module an…')
+  expect(title.length).toBe(40)
+})
+
+test('tool.call records the agent current tool and passes the call through', async ($, on) => {
+  messages = []
+  const { clock, store } = await setup(on, () => [agent('a1', 'running')])
+  let seen: unknown
+  on('tool.call', (_: any, e: any) => {
+    seen = e
+    return { result: {} }
+  })
+  await start($)
+  await $.tool.call({ tool: 'Bash', command: 'npm test', agentId: 'a1' })
+  await clock.advance(3000)
+
+  expect(seen).toBeDefined()
+  const mine = store.get('session:me') as {
+    agents: { currentTool?: string }[]
+  }
+  expect(mine.agents[0]?.currentTool).toBe('Bash: npm test')
+})
+
+test('/pin-artifact rejects non-https and adds a valid url', async ($, on) => {
+  messages = []
+  const { store } = await setup(on, () => [])
+  on('theme.set', (() => ({ value: { isDrawn: true } })) as any)
+  await start($)
+
+  const bad = await $.command.run({ command: 'pin-artifact', args: 'http://x.com/a' } as any)
+  expect(bad.text).toMatch(/https/)
+  expect(store.has('pins:artifacts')).toBe(false)
+
+  await $.command.run({ command: 'pin-artifact', args: 'https://x.com/a/report' } as any)
+  expect(store.get('pins:artifacts')).toEqual([
+    { url: 'https://x.com/a/report', name: 'report' },
+  ])
+
+  await $.command.run({ command: 'unpin-artifact', args: 'report' } as any)
+  expect(store.get('pins:artifacts')).toEqual([])
+})
+
+test('the collapse toggle hides the rows', async ($, on) => {
+  messages = []
+  const { clock } = await setup(on, () => [agent('a1', 'running')])
+  await start($)
+  await clock.settle()
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /task a1/ })).toBeTruthy()
+  await ui.press({ key: 'toggle-subagents' })
+  expect(await ui.find({ type: 'Text', text: /task a1/ })).toBeFalsy()
+  await ui.unmount()
+})
+
+test('the status bar passes on at zero agents and draws with some', async ($, on) => {
+  messages = []
+  let list: ReturnType<typeof agent>[] = []
+  const { clock } = await setup(on, () => list)
+  on('ui.render', ($: any, e: any) => {
+    const { Text } = $.ui.resolve(e)
+    return <Text>engine</Text>
+  })
+  await start($)
+  await clock.settle()
+  const BAR = {
+    plugin: 'agent-board',
+    component: 'AbovePrompt',
+    requestId: 'band',
+    props: {
+      hasSurvey: false,
+      isCollapsed: false,
+      isWorking: false,
+      maxRows: 3,
+      bodyColumns: 80,
+      scroll: { offset: 0, bodyRows: 3 },
+    },
+    surface: 'terminal',
+  } as const
+
+  let ui = await $.ui.mount(BAR as any)
+  expect(await ui.find({ type: 'Text', text: /engine/ })).toBeTruthy()
+  await ui.unmount()
+
+  list = [agent('a1', 'running'), agent('a2', 'waiting')]
+  await clock.advance(3000)
+  ui = await $.ui.mount(BAR as any)
+  expect(await ui.find({ type: 'Text', text: /2 subagents live/ })).toBeTruthy()
+  await ui.unmount()
+})
