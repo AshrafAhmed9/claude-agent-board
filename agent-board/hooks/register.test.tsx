@@ -1,4 +1,5 @@
 import { expect, mock, test } from 'claude-code/testing'
+import { modelFamily, pushRecent } from './model'
 
 const agent = (id: string, status: string) => ({
   id,
@@ -155,9 +156,9 @@ test('tool.call records the agent current tool and passes the call through', asy
 
   expect(seen).toBeDefined()
   const mine = store.get('session:me') as {
-    agents: { currentTool?: string }[]
+    agents: { recent?: { text: string }[] }[]
   }
-  expect(mine.agents[0]?.currentTool).toBe('Bash: npm test')
+  expect(mine.agents[0]?.recent?.[0]?.text).toBe('Bash: npm test')
 })
 
 test('/pin-artifact rejects non-https and adds a valid url', async ($, on) => {
@@ -186,9 +187,9 @@ test('the collapse toggle hides the rows', async ($, on) => {
   await clock.settle()
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await ui.find({ type: 'Text', text: /task a1/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Button', text: /task a1/ })).toBeTruthy()
   await ui.press({ key: 'toggle-subagents' })
-  expect(await ui.find({ type: 'Text', text: /task a1/ })).toBeFalsy()
+  expect(await ui.find({ type: 'Button', text: /task a1/ })).toBeFalsy()
   await ui.unmount()
 })
 
@@ -225,5 +226,53 @@ test('the status bar passes on at zero agents and draws with some', async ($, on
   await clock.advance(3000)
   ui = await $.ui.mount(BAR as any)
   expect(await ui.find({ type: 'Text', text: /2 subagents live/ })).toBeTruthy()
+  await ui.unmount()
+})
+
+test('model ids map to a family, unknown stays raw, none inherits', () => {
+  expect(modelFamily('claude-opus-4-1')).toBe('Opus')
+  expect(modelFamily('claude-sonnet-5-5')).toBe('Sonnet')
+  expect(modelFamily('claude-haiku-4')).toBe('Haiku')
+  expect(modelFamily('fable-1')).toBe('Fable')
+  expect(modelFamily('gpt-x')).toBe('gpt-x')
+  expect(modelFamily(undefined)).toBe('inherits')
+})
+
+test('the recent calls keep the newest five, newest first', async ($, on) => {
+  messages = []
+  const { clock, store } = await setup(on, () => [agent('a1', 'running')])
+  on('tool.call', () => ({ result: {} }))
+  await start($)
+  for (let i = 1; i <= 7; i++) {
+    await $.tool.call({ tool: 'Bash', command: `cmd${i}`, agentId: 'a1' } as any)
+  }
+  await clock.advance(3000)
+
+  const mine = store.get('session:me') as { agents: { recent: { text: string }[] }[] }
+  expect(mine.agents[0]?.recent.map(r => r.text)).toEqual([
+    'Bash: cmd7',
+    'Bash: cmd6',
+    'Bash: cmd5',
+    'Bash: cmd4',
+    'Bash: cmd3',
+  ])
+  expect(pushRecent(undefined, { at: 1, text: 'x' })).toEqual([{ at: 1, text: 'x' }])
+})
+
+test('pressing an agent row shows its Task line and again hides it', async ($, on) => {
+  messages = []
+  const { clock } = await setup(on, () => [
+    { ...agent('a1', 'running'), model: 'claude-haiku-4' } as any,
+  ])
+  await start($)
+  await clock.settle()
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /Task: task a1/ })).toBeFalsy()
+  await ui.press({ key: 'row-a1' })
+  expect(await ui.find({ type: 'Text', text: /Task: task a1/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /Model: claude-haiku-4/ })).toBeTruthy()
+  await ui.press({ key: 'row-a1' })
+  expect(await ui.find({ type: 'Text', text: /Task: task a1/ })).toBeFalsy()
   await ui.unmount()
 })

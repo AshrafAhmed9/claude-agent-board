@@ -5,7 +5,11 @@ export type BoardAgent = {
   status: string
   startedAt?: number
   tokens?: number
-  currentTool?: string
+  model?: string
+  recent?: { at: number; text: string }[]
+  cost?: number
+  full?: string
+  label?: string
 }
 
 export type BoardEntry = {
@@ -23,6 +27,7 @@ declare module 'claude-code' {
       board: BoardEntry[]
       pins: Pin[]
       collapsed: Record<string, boolean>
+      expanded: Record<string, boolean>
     }
   }
 }

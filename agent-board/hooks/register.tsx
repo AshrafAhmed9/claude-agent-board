@@ -3,6 +3,8 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import type { BoardEntry, Pin } from '../types'
 import { makeColors } from './make-colors.js'
+import { modelFamily, pushRecent } from './model'
+import type { Recent } from './model'
 
 const PANE = 'agent-board'
 const PREFIX = 'session:'
@@ -15,6 +17,7 @@ const GLYPH: Record<string, string> = { running: '●', waiting: '◐', pending:
 const board = atom({ plugin: 'agent-board', key: 'board' } as const, [])
 const pins = atom({ plugin: 'agent-board', key: 'pins' } as const, [])
 const collapsed = atom({ plugin: 'agent-board', key: 'collapsed' } as const, {})
+const expanded = atom({ plugin: 'agent-board', key: 'expanded' } as const, {})
 
 const { theme } = makeColors({
   label: 'Dark workbench',
@@ -85,14 +88,16 @@ async function applyTheme($: EngineInterface) {
 }
 
 export const register: Register = on => {
-  // What each agent last called, by agent id. Read at the next tick.
-  const current = new Map<string, string>()
+  // Each agent's last five tool calls, newest first. Read at the next tick.
+  const recent = new Map<string, Recent[]>()
   let title = ''
 
   on('tool.call', async ($, e, next) => {
     if (e.agentId) {
       const summary = summarize(e as unknown as Record<string, unknown>)
-      current.set(e.agentId, summary ? `${e.tool}: ${summary}` : e.tool)
+      const at = await $.clock.now()
+      const text = summary ? `${e.tool}: ${summary}` : e.tool
+      recent.set(e.agentId, pushRecent(recent.get(e.agentId), { at, text }))
     }
 
     return next(e)
@@ -109,8 +114,8 @@ export const register: Register = on => {
           if (first) title = short(oneLine(first.text), 40)
         }
         const live = (await $.agent.list()).filter(a => LIVE.includes(a.status))
-        for (const id of [...current.keys()]) {
-          if (!live.some(a => a.id === id)) current.delete(id)
+        for (const id of [...recent.keys()]) {
+          if (!live.some(a => a.id === id)) recent.delete(id)
         }
         const mine: BoardEntry = {
           sessionId,
@@ -123,7 +128,11 @@ export const register: Register = on => {
             status: a.status,
             startedAt: a.startTime,
             tokens: a.tokenCount,
-            currentTool: current.get(a.id),
+            model: a.model,
+            recent: recent.get(a.id),
+            cost: a.cost?.usd,
+            full: a.description,
+            label: oneLine(a.label || ''),
           })),
         }
         await $.store.set(PREFIX + sessionId, mine)
@@ -245,6 +254,7 @@ export const register: Register = on => {
     const entries = await read($, board)
     const pinned = await read($, pins)
     const fold = await read($, collapsed)
+    const open = await read($, expanded)
     const sessionId = await $.session.id()
     const now = await $.clock.now()
     const groups = entries.filter(g => g.agents.length > 0)
@@ -270,30 +280,54 @@ export const register: Register = on => {
             <Box key={g.sessionId} flexDirection="column" paddingLeft={2}>
               <Link href={chatUrl(g.sessionId)} label={g.title} />
               {g.agents.map(a => {
+                const isOpen = open[a.id] === true
                 const detail = [
-                  a.currentTool,
+                  a.recent?.[0]?.text,
                   a.startedAt === undefined ? undefined : age(now - a.startedAt),
                   a.tokens ? `${tokens(a.tokens)} tok` : undefined,
                 ].filter(Boolean)
 
                 return (
                   <Box key={a.id} flexDirection="column" paddingLeft={2}>
-                    <Box>
-                      <Text>
-                        {GLYPH[a.status] ?? '○'} {a.type}{' '}
-                        {short(a.description, 60)}{' '}
-                      </Text>
-                      {g.sessionId === sessionId && (
-                        <Button
-                          key={`open-${a.id}`}
-                          label="Open"
-                          onPress={() => $.ui.view({ agentId: a.id })}
-                        />
-                      )}
-                    </Box>
+                    <Button
+                      key={`row-${a.id}`}
+                      label={`${isOpen ? '▾' : '▸'} ${GLYPH[a.status] ?? '○'} ${a.type} [${modelFamily(a.model)}] ${short(a.description, 60)}`}
+                      onPress={() =>
+                        update($, expanded, x => ({ ...x, [a.id]: !x[a.id] }))
+                      }
+                    />
                     <Box paddingLeft={2}>
                       <Text dimColor>{detail.join(' · ')}</Text>
                     </Box>
+                    {isOpen && (
+                      <Box flexDirection="column" paddingLeft={2}>
+                        <Text dimColor>Model: {a.model ?? 'inherits'}</Text>
+                        <Text dimColor wrap="wrap">
+                          Task: {a.full ?? a.description}
+                        </Text>
+                        {a.label && a.label !== (a.full ?? a.description) && (
+                          <Text dimColor wrap="wrap">
+                            Progress: {a.label}
+                          </Text>
+                        )}
+                        {(a.recent ?? []).map(r => (
+                          <Text dimColor>
+                            {age(now - r.at)} ago  {r.text}
+                          </Text>
+                        ))}
+                        <Text dimColor>
+                          Tokens: {a.tokens ?? 0}
+                          {a.cost === undefined ? '' : ` · Cost: $${a.cost.toFixed(2)}`}
+                        </Text>
+                        {g.sessionId === sessionId && (
+                          <Button
+                            key={`open-${a.id}`}
+                            label="Open transcript"
+                            onPress={() => $.ui.view({ agentId: a.id })}
+                          />
+                        )}
+                      </Box>
+                    )}
                   </Box>
                 )
               })}
